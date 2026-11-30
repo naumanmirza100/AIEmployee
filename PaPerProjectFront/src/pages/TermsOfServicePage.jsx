@@ -121,7 +121,7 @@ const sections = [
     body: (
       <p>
         Questions about these terms go to{' '}
-        <a href="mailto:payperproject.laskon@gmail.com">payperproject.laskon@gmail.com</a>.
+        <a href="mailto:sales@laskontech.com">sales@laskontech.com</a>.
       </p>
     ),
   },
@@ -131,7 +131,7 @@ const TermsOfServicePage = () => (
   <LegalPage
     title="Terms of Service"
     description="The terms covering your use of the PayPerProject platform and its AI automation agents."
-    updated="8 September 2026"
+    updated="30 November 2026"
     intro="These terms govern your use of PayPerProject. By creating an account or using the platform, you agree to them."
     sections={sections}
   />

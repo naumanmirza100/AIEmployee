@@ -7,10 +7,10 @@ name: Deploy to VPS
 # only if the site answered. It used to be green as soon as the containers had
 # been started, whether or not the site came up.
 #
-# The tests run beside it. For now they do not hold the deploy up: they have
-# never been run on a clean machine, so a failure there may be about that
-# machine and not the code. Once that job has been green for a while, add it to
-# `needs:` on the deploy job and it becomes a gate.
+# The tests run first, and the deploy waits for them: since 30 Nov 2026 a failing
+# test stops the release (they had passed on all 15 releases before, 4 to 6
+# minutes each). In an emergency, run the workflow by hand from the Actions tab
+# with "skip the tests" ticked.
 on:
   push:
     branches:
@@ -21,13 +21,17 @@ on:
         description: "Try again a commit that already failed to deploy"
         type: boolean
         default: false
+      skip_tests:
+        description: "Skip the tests (emergencies only: deploys without them)"
+        type: boolean
+        default: false
 
 jobs:
   tests:
-    name: Tests (reported; does not hold up the deploy yet)
+    name: Tests (a failure stops the deploy)
+    if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.skip_tests) }}
     runs-on: ubuntu-latest
     timeout-minutes: 45
-    continue-on-error: true
     steps:
       - uses: actions/checkout@v4
       # In the same image the server runs, so that what passes here is what is deployed.
@@ -45,6 +49,9 @@ jobs:
           --settings=project_manager_ai.settings_test
 
   deploy:
+    needs: tests
+    # Only after the tests passed, or when they were skipped on purpose (the input above).
+    if: ${{ !cancelled() && (needs.tests.result == 'success' || (github.event_name == 'workflow_dispatch' && inputs.skip_tests)) }}
     runs-on: ubuntu-latest
     steps:
       # The SSH handshake to the VPS is occasionally flaky (i/o timeout on
@@ -119,6 +126,8 @@ jobs:
   website:
     name: Website (build, then upload to the hosting)
     needs: deploy
+    # Explicit, so a run with the tests skipped on purpose still uploads the website after a good deploy.
+    if: ${{ !cancelled() && needs.deploy.result == 'success' }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     concurrency:

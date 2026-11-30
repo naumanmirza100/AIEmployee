@@ -7,8 +7,8 @@ from django.shortcuts import get_object_or_404
 from django.core.files.storage import default_storage
 from django.core.files.base import ContentFile
 
-from core.models import ContactMessage, Complaint
-from api.serializers.contact import ContactMessageSerializer, ComplaintSerializer
+from core.models import ContactMessage
+from api.serializers.contact import ContactMessageSerializer
 from api.permissions import IsAdmin
 import logging
 
@@ -83,51 +83,6 @@ def submit_contact_form(request):
         return Response({
             'status': 'error',
             'message': 'Failed to submit contact form',
-        }, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
-
-
-@api_view(['POST'])
-@permission_classes([AllowAny])
-def submit_complaint(request):
-    """Submit complaint"""
-    try:
-        data = request.data.copy()
-        
-        complaint_data = {
-            'full_name': data.get('fullName') or data.get('full_name', ''),
-            'email': data.get('email', ''),
-            'phone': data.get('phone'),
-            'subject': data.get('subject', ''),
-            'description': data.get('description') or data.get('message', ''),
-            'related_project_id': data.get('relatedProjectId') or data.get('related_project_id'),
-            'status': 'pending'
-        }
-        
-        serializer = ComplaintSerializer(data=complaint_data)
-        
-        if serializer.is_valid():
-            complaint = serializer.save()
-            
-            return Response({
-                'status': 'success',
-                'message': 'Complaint submitted successfully',
-                'data': {
-                    'id': complaint.id,
-                    'message': 'Your complaint has been received and will be reviewed'
-                }
-            }, status=status.HTTP_201_CREATED)
-        
-        return Response({
-            'status': 'error',
-            'message': 'Validation error',
-            'errors': serializer.errors
-        }, status=status.HTTP_400_BAD_REQUEST)
-    
-    except Exception as e:
-        logger.exception('submit_complaint failed')
-        return Response({
-            'status': 'error',
-            'message': 'Failed to submit complaint',
         }, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
 
 
