@@ -1,7 +1,8 @@
 from rest_framework import status
-from rest_framework.decorators import api_view, permission_classes
+from rest_framework.decorators import api_view, permission_classes, throttle_classes
 from rest_framework.response import Response
 from rest_framework.permissions import AllowAny, IsAuthenticated
+from rest_framework.throttling import SimpleRateThrottle
 from django.shortcuts import get_object_or_404
 from django.core.files.storage import default_storage
 from django.core.files.base import ContentFile
@@ -14,8 +15,20 @@ import logging
 logger = logging.getLogger(__name__)
 
 
+class PublicMessageThrottle(SimpleRateThrottle):
+    """Each message now sends two emails, so a visitor (by IP, signed in or not) can send 10 an hour."""
+    scope = 'contact_public'
+
+    def get_rate(self):
+        return '10/hour'
+
+    def get_cache_key(self, request, view):
+        return self.cache_format % {'scope': self.scope, 'ident': self.get_ident(request)}
+
+
 @api_view(['POST'])
 @permission_classes([AllowAny])
+@throttle_classes([PublicMessageThrottle])
 def submit_contact_form(request):
     """Submit contact form with optional file upload"""
     try:
@@ -45,7 +58,10 @@ def submit_contact_form(request):
         
         if serializer.is_valid():
             contact = serializer.save()
-            
+            # The team's copy at sales@ and the visitor's "we got your message" (core/contact_mail.py).
+            from core.contact_mail import queue_contact_emails
+            queue_contact_emails(contact.id)
+
             return Response({
                 'status': 'success',
                 'message': 'Contact form submitted successfully',
