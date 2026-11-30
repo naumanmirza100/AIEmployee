@@ -1,7 +1,7 @@
 
-import React, { useState, useMemo, useRef } from 'react';
+import React, { useState, useMemo } from 'react';
 import { Helmet } from 'react-helmet';
-import { motion, AnimatePresence, useMotionValue, useSpring, useTransform } from 'framer-motion';
+import { motion, AnimatePresence } from 'framer-motion';
 import { 
   Leaf, Car, Plane, Banknote, Construction, Clapperboard, Landmark, HeartPulse, 
   ShieldCheck, BarChart3, Fuel, Home, ShoppingCart, Network, Truck, Ship, 
@@ -54,73 +54,21 @@ const categories = [
   'Primary Sectors'
 ];
 
+// The cards had a 192px picture area whose photos were never added: a dark empty panel on every card (found 27 Nov
+// 2026). It was removed with the hover effect that only served it; each card is its icon, name and description.
 const IndustryCard = ({ industry, t }) => {
-  const ref = useRef(null);
-
-  const x = useMotionValue(0);
-  const y = useMotionValue(0);
-
-  const mouseXSpring = useSpring(x);
-  const mouseYSpring = useSpring(y);
-
-  const top = useTransform(mouseYSpring, [0.5, -0.5], ["40%", "60%"]);
-  const left = useTransform(mouseXSpring, [0.5, -0.5], ["40%", "60%"]);
-
-  const handleMouseMove = (e) => {
-    if (!ref.current) return;
-    const rect = ref.current.getBoundingClientRect();
-    const width = rect.width;
-    const height = rect.height;
-    const mouseX = e.clientX - rect.left;
-    const mouseY = e.clientY - rect.top;
-    const xPct = mouseX / width - 0.5;
-    const yPct = mouseY / height - 0.5;
-
-    x.set(xPct);
-    y.set(yPct);
-  };
-
-  const handleMouseLeave = () => {
-    x.set(0);
-    y.set(0);
-  };
-
   return (
     <motion.div
-      ref={ref}
-      onMouseMove={handleMouseMove}
-      onMouseLeave={handleMouseLeave}
       variants={{
         hidden: { y: 30, opacity: 0, scale: 0.9 },
         visible: { y: 0, opacity: 1, scale: 1, transition: { type: 'spring', stiffness: 100, damping: 15 } },
       }}
-      style={{ transformStyle: "preserve-3d" }}
       className="h-full"
     >
       <Link to={`/industries/${industry.slug}`} className="block h-full">
-        <Card 
-          style={{ transform: "translateZ(75px)" }}
+        <Card
           className="h-full overflow-hidden group transition-all duration-300 flex flex-col bg-card/50 backdrop-blur-sm border-border/50 hover:border-primary/50 shadow-lg hover:shadow-primary/20"
         >
-          <div className="relative overflow-hidden h-48">
-            <motion.div
-              style={{
-                transform: "translateZ(50px)",
-                transformStyle: "preserve-3d",
-              }}
-              className="absolute inset-0"
-            >
-            </motion.div>
-            <div className="absolute inset-0 bg-gradient-to-t from-black/70 via-black/30 to-transparent opacity-100 transition-opacity duration-300"></div>
-            <motion.div
-              style={{
-                top,
-                left,
-                transform: "translateZ(25px) translateX(-50%) translateY(-50%)",
-              }}
-              className="absolute h-full w-full bg-gradient-to-r from-primary/20 via-primary/0 to-primary/20 opacity-0 group-hover:opacity-100 transition-opacity duration-500"
-            />
-          </div>
           <CardContent className="p-6 flex flex-col flex-grow bg-card">
             <div className="flex items-start gap-4 mb-4">
               <div className="p-3 bg-primary/10 rounded-lg flex-shrink-0 border border-primary/20">

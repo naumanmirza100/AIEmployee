@@ -128,7 +128,6 @@ urlpatterns = [
     
     # Contact endpoints
     re_path(r'^contact/?$', contact.submit_contact_form, name='submit_contact_form'),
-    re_path(r'^contact/complaints/?$', contact.submit_complaint, name='submit_complaint'),
     re_path(r'^contact/admin/?$', contact.list_contact_messages, name='list_contact_messages'),
     re_path(r'^contact/admin/(?P<id>\d+)/?$', contact.get_contact_message, name='get_contact_message'),
     re_path(r'^contact/admin/(?P<id>\d+)/status/?$', contact.update_contact_message_status, name='update_contact_message_status'),

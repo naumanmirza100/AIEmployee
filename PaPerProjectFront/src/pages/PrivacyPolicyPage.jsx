@@ -133,7 +133,7 @@ const sections = [
     body: (
       <p>
         Questions about this policy go to{' '}
-        <a href="mailto:payperproject.laskon@gmail.com">payperproject.laskon@gmail.com</a>.
+        <a href="mailto:sales@laskontech.com">sales@laskontech.com</a>.
       </p>
     ),
   },
@@ -143,7 +143,7 @@ const PrivacyPolicyPage = () => (
   <LegalPage
     title="Privacy Policy"
     description="What PayPerProject collects, how we use it, and exactly what our Google Calendar integration can and cannot do."
-    updated="8 September 2026"
+    updated="30 November 2026"
     intro="PayPerProject runs AI agents for recruitment, sales, marketing, HR, and operations work. This page covers what we collect from the companies using it, and what our Google Calendar integration is allowed to touch."
     sections={sections}
   />

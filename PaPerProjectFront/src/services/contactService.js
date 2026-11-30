@@ -51,23 +51,6 @@ export const submitContactForm = async (formData, file = null) => {
 };
 
 /**
- * Submit complaint
- */
-export const submitComplaint = async (complaintData) => {
-  try {
-    const response = await api.post('/contact/complaints', {
-      complaintName: complaintData.name || null,
-      complaintEmail: complaintData.email,
-      complaintMessage: complaintData.message,
-    });
-    return response;
-  } catch (error) {
-    console.error('Submit complaint error:', error);
-    throw error;
-  }
-};
-
-/**
  * Get all contact messages (Admin only)
  */
 export const getAllContactMessages = async (params = {}) => {
@@ -117,7 +100,6 @@ export const updateContactMessageStatus = async (id, status) => {
 
 export default {
   submitContactForm,
-  submitComplaint,
   getAllContactMessages,
   getContactMessageById,
   updateContactMessageStatus,
