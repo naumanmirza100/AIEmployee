@@ -16,6 +16,13 @@ def send_notification_email(company_user_id, topic_key, title, message, link=Non
     return deliver(company_user_id, topic_key, title, message, link)
 
 
+@shared_task(name='core.tasks.send_contact_emails')
+def send_contact_emails(contact_id, confirm=True):
+    """A message from the public site: the team's copy and the visitor's confirmation (core.contact_mail)."""
+    from core.contact_mail import send_contact_emails as send
+    return send(contact_id, confirm=confirm)
+
+
 @shared_task(name='core.tasks.reset_weekly_token_quotas')
 def reset_weekly_token_quotas():
     """Apply every managed-token reset that is due right now.
