@@ -366,3 +366,20 @@ class StripeChecksTests(TestCase):
             issues = check_stripe_configuration(None)
         self.assertEqual([i.id for i in issues], ['stripe.W001'])
         self.assertIn('live mode', issues[0].msg)
+
+
+class AdminCompanyListModeTests(TestCase):
+    """The admin's company list shows each company's Stripe mode, and offers no way to change it."""
+
+    def test_test_data_companies_show_test_and_every_other_company_live(self):
+        from django.contrib.auth.models import User
+        from api.views import company as company_views
+        stripe_testing.use(self, stripe_testing.STRIPE_BOTH)
+        Company.objects.create(name='Real Client Ltd', email='client@test.local')
+        demo_company()
+        admin = User.objects.create_superuser('root', 'root@test.local', 'x')
+        request = APIRequestFactory().get('/api/companies')
+        force_authenticate(request, user=admin)
+        rows = {r['name']: r for r in company_views.list_companies(request).data['data']}
+        self.assertEqual((rows['Real Client Ltd']['stripe_mode'], rows['Real Client Ltd']['stripe_test_data']), ('live', False))
+        self.assertEqual((rows['Margalla Software']['stripe_mode'], rows['Margalla Software']['stripe_test_data']), ('test', True))

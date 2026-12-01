@@ -18,6 +18,29 @@ import { aiPredictorService } from '@/services/aiPredictorService';
 import DashboardNavbar from '@/components/common/DashboardNavbar';
 import { getAdminNavItems } from '@/utils/adminNavItems';
 import { AgentPlansTab } from '@/components/admin/AgentPlansTab';
+
+// Which Stripe keys a company pays with (core/stripe_mode.py). Shown only: the Test data page's companies are
+// always test, every other company live, and there is deliberately no switch.
+const StripeModeBadge = ({ company }) => {
+  if (!company || company.stripe_mode === undefined) return null;
+  if (company.stripe_mode === 'test') {
+    return (
+      <Badge variant="outline" className="rounded-md bg-sky-500/15 text-sky-700 dark:text-sky-400 border-sky-500/30"
+        title="Pays with Stripe test cards only; nothing is charged.">
+        Stripe: test{company.stripe_test_data ? ' (test data)' : ''}
+      </Badge>
+    );
+  }
+  if (company.stripe_mode === 'live') {
+    return (
+      <Badge variant="outline" className="rounded-md bg-emerald-500/15 text-emerald-700 dark:text-emerald-400 border-emerald-500/30"
+        title="Pays with live Stripe, for real.">
+        Stripe: live
+      </Badge>
+    );
+  }
+  return <Badge variant="outline" className="rounded-md text-muted-foreground" title="No Stripe keys for this company's mode.">Stripe: off</Badge>;
+};
 import { 
   Search, 
   Mail, 
@@ -1531,10 +1554,11 @@ const AdminDashboardPage = () => {
                                 <span>Users: {company.user_count || 0}</span>
                                 <span>Jobs: {company.job_count || 0}</span>
                               </div>
-                              <div className="mt-2">
+                              <div className="mt-2 flex flex-wrap items-center gap-2">
                                 <Badge variant={company.is_active ? 'default' : 'secondary'}>
                                   {company.is_active ? 'Active' : 'Inactive'}
                                 </Badge>
+                                <StripeModeBadge company={company} />
                               </div>
                             </div>
                             <div className="flex flex-wrap gap-2">
@@ -2605,6 +2629,19 @@ const AdminDashboardPage = () => {
                     <div>
                       <label className="text-sm font-medium text-muted-foreground">Industry</label>
                       <p className="text-base">{selectedCompany.industry}</p>
+                    </div>
+                  )}
+                  {selectedCompany.stripe_mode !== undefined && (
+                    <div>
+                      <label className="text-sm font-medium text-muted-foreground">Payments</label>
+                      <div className="mt-1 space-y-1">
+                        <StripeModeBadge company={selectedCompany} />
+                        <p className="text-xs text-muted-foreground">
+                          {selectedCompany.stripe_test_data
+                            ? 'A test data company: always pays with Stripe test cards, nothing is charged.'
+                            : 'Pays with live Stripe, for real. Only test data companies use test mode; this cannot be changed.'}
+                        </p>
+                      </div>
                     </div>
                   )}
                   <div className="flex gap-4">

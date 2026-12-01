@@ -114,10 +114,15 @@ def list_companies(request):
         serializer = CompanySerializer(paginated_companies, many=True)
 
         # Add user_count and job_count to each company's data
+        from core import stripe_mode
         data = serializer.data
         for i, company in enumerate(paginated_companies):
             data[i]['user_count'] = company.user_count
             data[i]['job_count'] = company.job_count
+            # Shown, never set here: the Test data page's companies are always on Stripe's test keys, every other
+            # company on the live keys (core/stripe_mode.py). There is deliberately no switch.
+            data[i]['stripe_mode'] = stripe_mode.mode_for(company)
+            data[i]['stripe_test_data'] = stripe_mode.is_demo_company(company)
 
         return Response({
             'status': 'success',
