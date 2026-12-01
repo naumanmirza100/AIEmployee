@@ -422,9 +422,10 @@ def toggle_company_agent_status(request, purchaseId):
         stripe_cancelled = False
         if new_status == 'cancelled' and purchase.stripe_subscription_id:
             import stripe as _stripe
-            _stripe.api_key = getattr(djsettings, 'STRIPE_SECRET_KEY', None)
+            from core import stripe_mode
             try:
-                _stripe.Subscription.cancel(purchase.stripe_subscription_id)
+                _stripe.Subscription.cancel(purchase.stripe_subscription_id,
+                                            api_key=stripe_mode.key_for(purchase.company))
                 stripe_cancelled = True
             except _stripe.error.InvalidRequestError as exc:
                 # Already gone at Stripe's end — nothing left to cancel, proceed.

@@ -23,6 +23,8 @@ class Command(BaseCommand):
             '--dry-run', action='store_true',
             help='Show what would be synced without calling Stripe.',
         )
+        parser.add_argument('--mode', choices=['test', 'live'],
+                            help='Only this Stripe mode. Default: every mode that has keys.')
 
     def handle(self, *args, **options):
         from core.stripe_sync import sync_agent_plans_to_stripe, sync_stripe_products_and_prices
@@ -34,7 +36,8 @@ class Command(BaseCommand):
             if agent:
                 qs = qs.filter(agent_name=agent)
             for plan in qs.order_by('agent_name', 'sort_order'):
-                state = 'linked' if plan.stripe_price_id else 'NOT LINKED'
+                state = ', '.join(f"{m} {'linked' if plan.stripe_ids(m)[1] else 'NOT LINKED'}"
+                                  for m in ('test', 'live'))
                 self.stdout.write(
                     f'  {plan.agent_name:<24} {plan.display_label:<12} '
                     f'${plan.price_usd}/{plan.billing_interval}  [{state}]'
@@ -42,5 +45,7 @@ class Command(BaseCommand):
             self.stdout.write(self.style.WARNING('Dry run — nothing sent to Stripe.'))
             return
 
-        count = sync_agent_plans_to_stripe(agent) if agent else sync_stripe_products_and_prices()
+        modes = [options['mode']] if options.get('mode') else None
+        count = (sync_agent_plans_to_stripe(agent, modes=modes) if agent
+                 else sync_stripe_products_and_prices(modes=modes))
         self.stdout.write(self.style.SUCCESS(f'Synced {count} plan(s) to Stripe.'))

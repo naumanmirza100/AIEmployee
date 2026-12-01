@@ -14,6 +14,12 @@ only to new customers. That produced cohorts paying different amounts for the sa
 agent, and a price shown in the admin UI that nobody was actually being charged.)
 Affected companies are notified in-app; see `_notify_price_change`.
 
+Since 1 Dec 2026 there are two Stripe modes (core/stripe_mode.py): the demo companies
+use test mode, everyone else live mode. Test and live are separate object spaces, so
+every function here takes a `mode`, calls Stripe with that mode's key, and reads and
+writes that mode's ids on the plan (`AgentPlan.stripe_ids(mode)`). The sync runs for
+each mode that has keys.
+
 This is invoked explicitly — from `save_agent_plans` after an admin edit, and
 from the `sync_stripe_plans` management command — deliberately NOT from
 AppConfig.ready(). Startup is the wrong place: `ready()` fires in every gunicorn
@@ -24,19 +30,24 @@ the columns it reads even exist.
 import logging
 
 import stripe
-from django.conf import settings
+
+from core import stripe_mode
 
 logger = logging.getLogger(__name__)
 
 
-def _stripe_ready():
-    """True when a usable Stripe secret key is configured."""
-    secret_key = getattr(settings, 'STRIPE_SECRET_KEY', None)
-    if not secret_key or secret_key == 'sk_test_placeholder':
+def _key(mode):
+    """The secret key for `mode` ('' when that mode has no keys)."""
+    return stripe_mode.secret_key(mode)
+
+
+def _modes(modes=None):
+    """The modes to work on: the ones asked for that have keys, or every mode that has keys."""
+    wanted = list(modes) if modes else list(stripe_mode.MODES)
+    ready = [m for m in wanted if stripe_mode.configured(m)]
+    if not ready:
         logger.info('Stripe not configured; skipping product/price sync.')
-        return False
-    stripe.api_key = secret_key
-    return True
+    return ready
 
 
 def _price_matches(price, plan):
@@ -57,7 +68,7 @@ def _price_matches(price, plan):
     )
 
 
-def _find_existing_price(product_id, plan):
+def _find_existing_price(product_id, plan, mode):
     """An existing ACTIVE Price on this Product matching the plan's terms, or None.
 
     Without this the sync churns. `_price_matches` requires `active`, so the moment
@@ -70,7 +81,8 @@ def _find_existing_price(product_id, plan):
     `_ensure_product` already applies to Products.
     """
     try:
-        for price in stripe.Price.list(product=product_id, active=True, limit=100).auto_paging_iter():
+        for price in stripe.Price.list(product=product_id, active=True, limit=100,
+                                       api_key=_key(mode)).auto_paging_iter():
             if _price_matches(price, plan):
                 return price
     except stripe.error.StripeError as exc:
@@ -78,12 +90,12 @@ def _find_existing_price(product_id, plan):
     return None
 
 
-def _archive_price(price_id):
+def _archive_price(price_id, mode):
     """Deactivate a Stripe Price. Never delete — subscriptions still reference it."""
     if not price_id:
         return
     try:
-        stripe.Price.modify(price_id, active=False)
+        stripe.Price.modify(price_id, active=False, api_key=_key(mode))
         logger.info('Archived Stripe Price %s', price_id)
     except stripe.error.InvalidRequestError:
         logger.info('Stripe Price %s already gone; nothing to archive.', price_id)
@@ -151,7 +163,7 @@ def _notify_price_change(subscription, agent_name, old_cents, new_cents):
         logger.warning('Could not notify company %s of price change: %s', company.id, exc)
 
 
-def _migrate_subscriptions_to_price(old_price_id, new_price, agent_name):
+def _migrate_subscriptions_to_price(old_price_id, new_price, agent_name, mode):
     """Move live subscriptions from a superseded Price onto the new one.
 
     `proration_behavior='none'` is the whole point: the new amount is picked up by
@@ -172,7 +184,7 @@ def _migrate_subscriptions_to_price(old_price_id, new_price, agent_name):
 
     migrated = 0
     try:
-        subs = stripe.Subscription.list(price=old_price_id, status='all', limit=100)
+        subs = stripe.Subscription.list(price=old_price_id, status='all', limit=100, api_key=_key(mode))
         for sub in subs.auto_paging_iter():
             if sub.get('status') not in ('active', 'trialing', 'past_due', 'unpaid'):
                 continue
@@ -190,6 +202,7 @@ def _migrate_subscriptions_to_price(old_price_id, new_price, agent_name):
                     items=[{'id': item['id'], 'price': new_price_id}],
                     proration_behavior='none',
                     billing_cycle_anchor='unchanged',
+                    api_key=_key(mode),
                 )
             except stripe.error.StripeError as exc:
                 logger.error('Could not migrate subscription %s to price %s: %s',
@@ -206,7 +219,7 @@ def _migrate_subscriptions_to_price(old_price_id, new_price, agent_name):
     return migrated
 
 
-def _ensure_product(agent_name, existing_product_id=None):
+def _ensure_product(agent_name, existing_product_id=None, mode=stripe_mode.TEST):
     """Find-or-create the Stripe Product for one agent. Returns its id or None."""
     from core.models import MODULE_DISPLAY_NAMES
 
@@ -214,7 +227,7 @@ def _ensure_product(agent_name, existing_product_id=None):
 
     if existing_product_id:
         try:
-            product = stripe.Product.retrieve(existing_product_id)
+            product = stripe.Product.retrieve(existing_product_id, api_key=_key(mode))
             if product.get('active'):
                 return existing_product_id
         except stripe.error.InvalidRequestError:
@@ -224,7 +237,8 @@ def _ensure_product(agent_name, existing_product_id=None):
     # duplicate — this is what makes a concurrent second caller converge on the
     # same Product instead of creating its own.
     try:
-        found = stripe.Product.search(query=f"metadata['agent_name']:'{agent_name}' AND active:'true'", limit=1)
+        found = stripe.Product.search(query=f"metadata['agent_name']:'{agent_name}' AND active:'true'", limit=1,
+                                      api_key=_key(mode))
         if found and found.get('data'):
             return found['data'][0]['id']
     except stripe.error.StripeError as exc:
@@ -235,28 +249,30 @@ def _ensure_product(agent_name, existing_product_id=None):
             name=display_name,
             description=f'{display_name} — AI Agent subscription',
             metadata={'agent_name': agent_name},
+            api_key=_key(mode),
         )
-        logger.info('Created Stripe Product %s for %s', product.id, agent_name)
+        logger.info('Created Stripe %s Product %s for %s', mode, product.id, agent_name)
         return product.id
     except stripe.error.StripeError as exc:
         logger.error('Failed to create Stripe Product for %s: %s', agent_name, exc)
         return None
 
 
-def sync_agent_plans_to_stripe(agent_name, archive_prices_for=None):
-    """Reconcile one agent's active AgentPlans with Stripe.
+def sync_agent_plans_to_stripe(agent_name, archive_prices_for=None, modes=None):
+    """Reconcile one agent's active AgentPlans with Stripe, in each mode that has keys (or the `modes` given).
 
     `archive_prices_for` is an iterable of AgentPlan rows the caller has already
     deleted locally; their Stripe Prices get archived so they can't be checked
-    out against. Returns the number of plans synced.
+    out against. Returns the number of plans synced, summed over the modes.
     """
+    return sum(_sync_agent_in_mode(agent_name, mode, archive_prices_for) for mode in _modes(modes))
+
+
+def _sync_agent_in_mode(agent_name, mode, archive_prices_for=None):
     from core.models import AgentPlan
 
-    if not _stripe_ready():
-        return 0
-
     for dead in (archive_prices_for or []):
-        _archive_price(getattr(dead, 'stripe_price_id', None))
+        _archive_price(dead.stripe_ids(mode)[1], mode)
 
     plans = list(
         AgentPlan.objects.filter(agent_name=agent_name, is_active=True)
@@ -265,30 +281,31 @@ def sync_agent_plans_to_stripe(agent_name, archive_prices_for=None):
     if not plans:
         return 0
 
-    seed_product = next((p.stripe_product_id for p in plans if p.stripe_product_id), None)
-    product_id = _ensure_product(agent_name, seed_product)
+    seed_product = next((p.stripe_ids(mode)[0] for p in plans if p.stripe_ids(mode)[0]), None)
+    product_id = _ensure_product(agent_name, seed_product, mode)
     if not product_id:
         return 0
 
     synced = 0
     for plan in plans:
+        plan_product_id, plan_price_id = plan.stripe_ids(mode)
         existing_price = None
-        if plan.stripe_price_id:
+        if plan_price_id:
             try:
-                existing_price = stripe.Price.retrieve(plan.stripe_price_id)
+                existing_price = stripe.Price.retrieve(plan_price_id, api_key=_key(mode))
             except stripe.error.InvalidRequestError:
                 existing_price = None
             except stripe.error.StripeError as exc:
-                logger.warning('Could not read Stripe Price %s: %s', plan.stripe_price_id, exc)
+                logger.warning('Could not read Stripe Price %s: %s', plan_price_id, exc)
                 continue
 
         # Still correct and on the right Product? Nothing to do.
-        if _price_matches(existing_price, plan) and plan.stripe_product_id == product_id:
+        if _price_matches(existing_price, plan) and plan_product_id == product_id:
             synced += 1
             continue
 
         # Adopt an equivalent Price already on this Product before minting another.
-        price = _find_existing_price(product_id, plan)
+        price = _find_existing_price(product_id, plan, mode)
         if price is None:
             try:
                 price = stripe.Price.create(
@@ -297,40 +314,41 @@ def sync_agent_plans_to_stripe(agent_name, archive_prices_for=None):
                     currency='usd',
                     recurring={'interval': plan.billing_interval or 'month'},
                     metadata={'agent_name': agent_name, 'plan_id': str(plan.id)},
+                    api_key=_key(mode),
                 )
             except stripe.error.StripeError as exc:
-                logger.error('Failed to create Stripe Price for plan %s: %s', plan.id, exc)
+                logger.error('Failed to create Stripe %s Price for plan %s: %s', mode, plan.id, exc)
                 continue
 
         # Move existing subscribers onto the new Price, effective at their next
         # renewal. Done BEFORE archiving the old Price: Stripe will not accept a
         # subscription update that points at an inactive price.
         if existing_price and existing_price.get('id') != price.id:
-            moved = _migrate_subscriptions_to_price(existing_price['id'], price, agent_name)
+            moved = _migrate_subscriptions_to_price(existing_price['id'], price, agent_name, mode)
             if moved:
-                logger.info('Price change for %s (%s): %d subscription(s) move at next renewal',
-                            agent_name, plan.billing_interval, moved)
+                logger.info('Price change for %s (%s, %s): %d subscription(s) move at next renewal',
+                            agent_name, plan.billing_interval, mode, moved)
 
         # Archive the superseded Price only after the replacement exists, so a
         # failure above can never leave the plan with no usable price at all.
         if existing_price and existing_price.get('id') != price.id:
-            _archive_price(existing_price['id'])
+            _archive_price(existing_price['id'], mode)
 
-        plan.stripe_product_id = product_id
-        plan.stripe_price_id = price.id
-        plan.save(update_fields=['stripe_product_id', 'stripe_price_id', 'updated_at'])
+        fields = plan.set_stripe_ids(mode, product_id, price.id)
+        plan.save(update_fields=fields + ['updated_at'])
         synced += 1
-        logger.info('Synced plan %s → Stripe Price %s (%s $%s)',
-                    plan.id, price.id, plan.billing_interval, plan.price_usd)
+        logger.info('Synced plan %s → Stripe %s Price %s (%s $%s)',
+                    plan.id, mode, price.id, plan.billing_interval, plan.price_usd)
 
     return synced
 
 
-def sync_stripe_products_and_prices():
-    """Reconcile every agent's active plans with Stripe. Returns total synced."""
+def sync_stripe_products_and_prices(modes=None):
+    """Reconcile every agent's active plans with Stripe, in each mode that has keys. Returns total synced."""
     from core.models import AgentPlan
 
-    if not _stripe_ready():
+    modes = _modes(modes)
+    if not modes:
         return 0
 
     agent_names = (
@@ -339,7 +357,7 @@ def sync_stripe_products_and_prices():
     )
     total = 0
     for agent_name in agent_names:
-        total += sync_agent_plans_to_stripe(agent_name)
+        total += sync_agent_plans_to_stripe(agent_name, modes=modes)
     logger.info('Stripe sync complete: %d plan(s) synced.', total)
     return total
 
@@ -357,10 +375,10 @@ def sync_stripe_products_and_prices():
 # really a new object, and with two candidates there is no way to know which one the
 # admin meant.
 
-def _agent_for_product(product_id):
+def _agent_for_product(product_id, mode):
     """The agent a Stripe Product belongs to, from its metadata. None if not ours."""
     try:
-        product = stripe.Product.retrieve(product_id)
+        product = stripe.Product.retrieve(product_id, api_key=_key(mode))
     except stripe.error.StripeError as exc:
         logger.warning('Could not retrieve Stripe Product %s: %s', product_id, exc)
         return None
@@ -387,7 +405,7 @@ def _alert_admins_unadopted(title, message):
         logger.warning('Could not alert admins about unadopted price: %s', exc)
 
 
-def adopt_stripe_price(price, notify=True):
+def adopt_stripe_price(price, notify=True, mode=None):
     """Adopt a dashboard-made Price into AgentPlan. Returns a short status string.
 
     The echo-loop breaker is `metadata.plan_id`: every Price this app mints carries
@@ -404,6 +422,9 @@ def adopt_stripe_price(price, notify=True):
     """
     from core.models import AgentPlan, MODULE_DISPLAY_NAMES
 
+    # The mode is the Price's own: Stripe stamps every object with `livemode`.
+    if mode is None:
+        mode = stripe_mode.LIVE if price.get('livemode') else stripe_mode.TEST
     price_id = price.get('id')
     metadata = price.get('metadata') or {}
 
@@ -436,7 +457,7 @@ def adopt_stripe_price(price, notify=True):
     product_id = price.get('product')
     if isinstance(product_id, dict):
         product_id = product_id.get('id')
-    agent_name = _agent_for_product(product_id) if product_id else None
+    agent_name = _agent_for_product(product_id, mode) if product_id else None
     if not agent_name:
         return 'not_ours'  # a Product we did not create
 
@@ -478,25 +499,32 @@ def adopt_stripe_price(price, notify=True):
     plan = plans[0]
     amount = (price.get('unit_amount') or 0) / 100
 
-    if plan.stripe_price_id == price_id and float(plan.price_usd) == amount:
+    old_product_id, old_price_id = plan.stripe_ids(mode)
+    if old_price_id == price_id and float(plan.price_usd) == amount:
         return 'unchanged'  # idempotent replay
 
-    old_price_id = plan.stripe_price_id
     old_amount = float(plan.price_usd)
-    plan.stripe_price_id = price_id
     plan.price_usd = amount
-    if product_id:
-        plan.stripe_product_id = product_id
-    plan.save(update_fields=['stripe_price_id', 'price_usd', 'stripe_product_id', 'updated_at'])
+    fields = plan.set_stripe_ids(mode, product_id or old_product_id, price_id)
+    plan.save(update_fields=fields + ['price_usd', 'updated_at'])
 
-    logger.info('Adopted Stripe Price %s for %s (%s): $%s -> $%s',
-                price_id, agent_name, interval, old_amount, amount)
+    logger.info('Adopted Stripe %s Price %s for %s (%s): $%s -> $%s',
+                mode, price_id, agent_name, interval, old_amount, amount)
 
     # Same treatment a price change made in our own admin gets: move existing
     # subscribers at their next renewal and tell them. Skipped when the plan had no
     # price yet — there is nobody on it to move.
     if old_price_id and old_price_id != price_id:
-        _migrate_subscriptions_to_price(old_price_id, price, agent_name)
-        _archive_price(old_price_id)
+        _migrate_subscriptions_to_price(old_price_id, price, agent_name, mode)
+        _archive_price(old_price_id, mode)
+
+    # The amount is the plan's, shared by both modes: bring the other mode's Price in line. Best effort; the next
+    # sync (any admin save, or sync_stripe_plans) does it too.
+    if old_amount != amount:
+        other = [m for m in stripe_mode.MODES if m != mode]
+        try:
+            sync_agent_plans_to_stripe(agent_name, modes=other)
+        except Exception as exc:  # noqa: BLE001 - the adoption itself stands
+            logger.warning('Adopted %s price for %s, but the other mode could not be synced: %s', mode, agent_name, exc)
 
     return 'adopted'

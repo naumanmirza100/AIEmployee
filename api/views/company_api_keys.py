@@ -620,8 +620,10 @@ def create_key_checkout_session(request, request_id):
         return Response({'status': 'error', 'message': f'Request is {req.status}, expected payment_pending'},
                         status=status.HTTP_400_BAD_REQUEST)
 
-    stripe.api_key = getattr(settings, 'STRIPE_SECRET_KEY', None)
-    if not stripe.api_key or stripe.api_key == 'sk_test_placeholder':
+    # The company's own Stripe mode (core/stripe_mode.py): test for the demo companies, live for everyone else.
+    from core import stripe_mode
+    key = stripe_mode.key_for(company)
+    if not key:
         return Response({'status': 'error', 'message': 'Stripe is not configured.'},
                         status=status.HTTP_503_SERVICE_UNAVAILABLE)
 
@@ -663,6 +665,7 @@ def create_key_checkout_session(request, request_id):
             },
             success_url=f'{frontend_url}/company/settings/api-keys?key_session={{CHECKOUT_SESSION_ID}}',
             cancel_url=f'{frontend_url}/company/settings/api-keys',
+            api_key=key,
         )
         req.stripe_session_id = session.id
         req.save(update_fields=['stripe_session_id'])
@@ -683,12 +686,17 @@ def verify_key_session(request, session_id):
     from django.utils import timezone
     company = request.user.company
 
-    stripe.api_key = getattr(settings, 'STRIPE_SECRET_KEY', None)
-    if not stripe.api_key:
+    # Read the session with the key of the company's own mode: a session from the other mode is not found, so a test
+    # card can never pay a live company's request.
+    from core import stripe_mode
+    key = stripe_mode.key_for(company)
+    if not key:
         return Response({'status': 'error', 'message': 'Stripe not configured.'}, status=status.HTTP_503_SERVICE_UNAVAILABLE)
+    if stripe_mode.mode_of_session_id(session_id) != stripe_mode.mode_for(company):
+        return Response({'status': 'error', 'message': 'Request not found.'}, status=status.HTTP_404_NOT_FOUND)
 
     try:
-        session = stripe.checkout.Session.retrieve(session_id)
+        session = stripe.checkout.Session.retrieve(session_id, api_key=key)
     except stripe.error.StripeError as exc:
         return Response({'status': 'error', 'message': str(exc)}, status=status.HTTP_502_BAD_GATEWAY)
 

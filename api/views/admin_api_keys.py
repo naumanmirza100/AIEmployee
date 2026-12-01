@@ -1466,7 +1466,8 @@ def _serialize_plan(p):
         'is_active': p.is_active,
         'sort_order': p.sort_order,
         'billing_interval': p.billing_interval,
-        'stripe_price_id': p.stripe_price_id,
+        'stripe_price_id': p.stripe_price_id,             # test mode
+        'stripe_live_price_id': p.stripe_live_price_id,   # live mode (core/stripe_mode.py)
     }
 
 

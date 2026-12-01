@@ -15,51 +15,46 @@ import os
 from django.conf import settings
 from django.core.checks import Error as CheckError, Warning as CheckWarning, register
 
-PLACEHOLDERS = {
-    'STRIPE_SECRET_KEY': 'sk_test_placeholder',
-    'STRIPE_PUBLISHABLE_KEY': 'pk_test_placeholder',
-    'STRIPE_WEBHOOK_SECRET': 'whsec_placeholder',
-}
-
 
 @register('stripe')
 def check_stripe_configuration(app_configs, **kwargs):
-    """Warn when Stripe is half-configured. Silent when it is not configured at all."""
+    """Warn when a Stripe mode is half-configured. Silent for a mode with no secret key at all.
+
+    Each mode (test for the demo companies, live for everyone else; core/stripe_mode.py) needs its own webhook secret
+    and publishable key."""
+    from core import stripe_mode
     issues = []
 
-    def is_set(name):
-        value = getattr(settings, name, None) or ''
-        return bool(value) and value != PLACEHOLDERS[name]
-
-    secret_set = is_set('STRIPE_SECRET_KEY')
-
-    # Stripe is optional. Only complain once the secret key says it is meant to work.
-    if not secret_set:
+    modes = stripe_mode.configured_modes()
+    # Stripe is optional. Only complain once a secret key says it is meant to work.
+    if not modes:
         return issues
 
-    if not is_set('STRIPE_WEBHOOK_SECRET'):
-        issues.append(CheckWarning(
-            'STRIPE_WEBHOOK_SECRET is not set, but Stripe is configured.',
-            hint=(
-                'Every webhook will be rejected with 503, so subscription renewals, '
-                'cancellations and payment failures will NOT sync — subscribers keep '
-                'access after they stop paying. For local dev run `stripe listen '
-                '--forward-to localhost:8000/api/modules/stripe-webhook` and use the '
-                'secret it prints. For a deployed environment register a destination '
-                'in the Stripe dashboard and use ITS secret. See docs/STRIPE.md.'
-            ),
-            id='stripe.W001',
-        ))
+    for mode in modes:
+        upper = mode.upper()
+        if not stripe_mode.webhook_secret(mode):
+            issues.append(CheckWarning(
+                f'Stripe {mode} mode has a secret key but no webhook secret (STRIPE_{upper}_WEBHOOK_SECRET).',
+                hint=(
+                    'Every webhook from that mode will be rejected, so subscription renewals, '
+                    'cancellations and payment failures will NOT sync — subscribers keep '
+                    'access after they stop paying. For local dev run `stripe listen '
+                    '--forward-to localhost:8000/api/modules/stripe-webhook` and use the '
+                    'secret it prints. For a deployed environment register a destination '
+                    'in the Stripe dashboard and use ITS secret. See docs/STRIPE.md.'
+                ),
+                id='stripe.W001',
+            ))
 
-    if not is_set('STRIPE_PUBLISHABLE_KEY'):
-        issues.append(CheckWarning(
-            'STRIPE_PUBLISHABLE_KEY is not set, but Stripe is configured.',
-            hint=(
-                'The in-app card form cannot load without it; Billing falls back to '
-                'the hosted Stripe portal. See docs/STRIPE.md.'
-            ),
-            id='stripe.W002',
-        ))
+        if not stripe_mode.publishable_key(mode):
+            issues.append(CheckWarning(
+                f'Stripe {mode} mode has a secret key but no publishable key (STRIPE_{upper}_PUBLISHABLE_KEY).',
+                hint=(
+                    'The in-app card form cannot load without it; Billing falls back to '
+                    'the hosted Stripe portal. See docs/STRIPE.md.'
+                ),
+                id='stripe.W002',
+            ))
 
     frontend_url = getattr(settings, 'FRONTEND_URL', '') or ''
     if not frontend_url:

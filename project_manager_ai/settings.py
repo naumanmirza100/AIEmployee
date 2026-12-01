@@ -1026,6 +1026,14 @@ CORS_ALLOW_METHODS = [
 STRIPE_SECRET_KEY = os.getenv('STRIPE_SECRET_KEY', 'sk_test_placeholder')
 STRIPE_PUBLISHABLE_KEY = os.getenv('STRIPE_PUBLISHABLE_KEY', 'pk_test_placeholder')
 STRIPE_WEBHOOK_SECRET = os.getenv('STRIPE_WEBHOOK_SECRET', 'whsec_placeholder')
+# One set of keys per Stripe mode (core/stripe_mode.py): the Test data page's demo companies always use TEST, every
+# other company uses LIVE once these are set. The single set above still works and fills the mode its key is for.
+STRIPE_TEST_SECRET_KEY = os.getenv('STRIPE_TEST_SECRET_KEY', '').strip()
+STRIPE_TEST_PUBLISHABLE_KEY = os.getenv('STRIPE_TEST_PUBLISHABLE_KEY', '').strip()
+STRIPE_TEST_WEBHOOK_SECRET = os.getenv('STRIPE_TEST_WEBHOOK_SECRET', '').strip()
+STRIPE_LIVE_SECRET_KEY = os.getenv('STRIPE_LIVE_SECRET_KEY', '').strip()
+STRIPE_LIVE_PUBLISHABLE_KEY = os.getenv('STRIPE_LIVE_PUBLISHABLE_KEY', '').strip()
+STRIPE_LIVE_WEBHOOK_SECRET = os.getenv('STRIPE_LIVE_WEBHOOK_SECRET', '').strip()
 # Google Calendar / Meet integration (for auto-generating Meet links on booking)
 GOOGLE_CLIENT_ID     = os.getenv('GOOGLE_CLIENT_ID', '')
 GOOGLE_CLIENT_SECRET = os.getenv('GOOGLE_CLIENT_SECRET', '')

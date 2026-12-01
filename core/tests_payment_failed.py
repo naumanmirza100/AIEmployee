@@ -13,6 +13,7 @@ from django.utils import timezone
 
 from api.middleware.module_access import ModuleAccessMiddleware
 from api.views import module_purchase
+from core import stripe_testing
 from core.models import Company, CompanyModulePurchase, CompanyUser, CompanyUserToken
 from project_manager_agent.models import PMNotification
 
@@ -73,7 +74,7 @@ class PaymentFailedTests(TestCase):
         self.assertIn('paused for everyone', self.alerts()[0].message)
 
     def test_and_when_the_scheduled_check_does(self):
-        with mock.patch.object(module_purchase.stripe, 'api_key', 'sk_test_' + 'x' * 24), \
+        with self.settings(**stripe_testing.STRIPE_TEST_ONLY), \
                 mock.patch.object(module_purchase.stripe.Subscription, 'retrieve',
                                   return_value=subscription('past_due')):
             CompanyModulePurchase.objects.filter(pk=self.purchase.pk).update(

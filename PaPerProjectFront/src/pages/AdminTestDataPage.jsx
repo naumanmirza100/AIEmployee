@@ -8,6 +8,7 @@ import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription, Di
 import { useToast } from '@/components/ui/use-toast';
 import {
   Loader2, FlaskConical, Plus, Trash2, RefreshCw, AlertTriangle, Copy, Eye, EyeOff, Building2, Users, Bot, KeyRound,
+  CreditCard,
 } from 'lucide-react';
 import DashboardNavbar from '@/components/common/DashboardNavbar';
 import { getAdminNavItems } from '@/utils/adminNavItems';
@@ -111,6 +112,12 @@ const CompanyCard = ({ snap }) => {
             {snap.loaded
               ? <Badge variant="outline" className="rounded-md bg-emerald-500/15 text-emerald-400 border-emerald-500/30">Added</Badge>
               : <Badge variant="outline" className="rounded-md text-muted-foreground">Not added</Badge>}
+            {snap.loaded && snap.stripe_mode === 'test' && (
+              <Badge variant="outline" className="rounded-md bg-sky-500/15 text-sky-600 dark:text-sky-400 border-sky-500/30"
+                title="This company pays with Stripe test cards only; nothing is charged.">
+                Stripe: test mode
+              </Badge>
+            )}
           </CardTitle>
           <CardDescription>
             {snap.label}. {fmt(snap.rows)} records, saved {formatDate(snap.made_at)}
@@ -147,6 +154,12 @@ const CompanyCard = ({ snap }) => {
                 {agents.map((a) => <Badge key={a} variant="outline" className="rounded-md">{a}</Badge>)}
               </div>
             ) : <div className="text-sm text-muted-foreground">None.</div>}
+            {snap.stripe_mode === 'test' && (
+              <p className="text-xs text-muted-foreground">
+                Its agents are paid with Stripe's test card in test mode. To buy another agent in a demo, use the card
+                4242 4242 4242 4242, any future date and any CVC. Nothing is charged.
+              </p>
+            )}
           </div>
 
           <div className="space-y-2">
@@ -174,6 +187,7 @@ const AdminTestDataPage = () => {
   const { toast } = useToast();
   const { startUpload } = useBackgroundUpload();
   const [snapshots, setSnapshots] = useState([]);
+  const [stripeState, setStripeState] = useState(null);
   const [run, setRun] = useState(null);
   const [lastRun, setLastRun] = useState(null);
   const [loading, setLoading] = useState(true);
@@ -193,6 +207,7 @@ const AdminTestDataPage = () => {
     try {
       const resp = await testDataService.getTestData();
       setSnapshots(resp?.snapshots || []);
+      setStripeState(resp?.stripe || null);
       setRun(resp?.running || null);
       setLastRun(resp?.last || null);
     } catch (e) {
@@ -322,6 +337,24 @@ const AdminTestDataPage = () => {
               </CardContent>
             )}
           </Card>
+
+          {stripeState && (
+            <div className="rounded-md border border-border/60 bg-white/[0.02] p-3 text-sm flex items-start gap-2">
+              <CreditCard className="w-4 h-4 shrink-0 mt-0.5 text-violet-400" />
+              <div className="space-y-0.5 min-w-0">
+                <div className="font-semibold">Payments</div>
+                <div className="text-muted-foreground">
+                  {stripeState.demo_companies_use === 'test'
+                    ? 'The demo companies always use Stripe test mode: test cards only, nothing charged.'
+                    : 'Stripe test keys are not set, so the demo companies cannot pay for anything.'}
+                  {' '}
+                  {stripeState.live_configured
+                    ? 'Every other company pays with live Stripe, for real.'
+                    : 'Live Stripe keys are not set yet, so every other company also uses test mode and nobody can pay for real.'}
+                </div>
+              </div>
+            </div>
+          )}
 
           <div className="flex items-center justify-between">
             <h2 className="text-base font-semibold">Demo companies</h2>

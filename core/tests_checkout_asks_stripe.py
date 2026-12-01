@@ -14,6 +14,7 @@ from django.utils import timezone
 from rest_framework.test import APIRequestFactory, force_authenticate
 
 from api.views import module_purchase
+from core import stripe_testing
 from core.models import AgentPlan, Company, CompanyModulePurchase, CompanyUser
 
 
@@ -32,8 +33,8 @@ class CheckoutAsksStripeTests(TestCase):
                                                 role='admin', password_hash='x', is_active=True)
         self.plan = AgentPlan.objects.create(agent_name='hr_agent', billing_interval='month', price_usd=10,
                                              stripe_price_id='price_1', is_active=True)
-        for patcher in (mock.patch.object(module_purchase.stripe, 'api_key', 'sk_test_' + 'x' * 24),   # made up
-                        mock.patch.object(module_purchase, '_ensure_stripe_customer', return_value='cus_1')):
+        stripe_testing.use(self, stripe_testing.STRIPE_TEST_ONLY)     # made-up keys
+        for patcher in (mock.patch.object(module_purchase, '_ensure_stripe_customer', return_value='cus_1'),):
             patcher.start()
             self.addCleanup(patcher.stop)
         opened = mock.patch.object(module_purchase.stripe.checkout.Session, 'create',

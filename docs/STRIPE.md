@@ -27,13 +27,32 @@ ours — Stripe is not a place to author plans.
 
 ## Environment variables
 
+Since 1 Dec 2026 there is one set of keys per Stripe mode (`core/stripe_mode.py`):
+
 ```
-STRIPE_SECRET_KEY=sk_test_...       # or sk_live_...
-STRIPE_PUBLISHABLE_KEY=pk_test_...  # served to the frontend by /modules/billing-overview
-STRIPE_WEBHOOK_SECRET=whsec_...     # see below — NOT interchangeable
-FRONTEND_URL=http://localhost:3000  # checkout success/cancel + portal return
+STRIPE_TEST_SECRET_KEY=sk_test_...       # the PayPerProject sandbox
+STRIPE_TEST_PUBLISHABLE_KEY=pk_test_...  # served to the frontend by /modules/billing-overview
+STRIPE_TEST_WEBHOOK_SECRET=whsec_...     # the sandbox webhook's own secret
+STRIPE_LIVE_SECRET_KEY=sk_live_...       # the live account (after its business is verified)
+STRIPE_LIVE_PUBLISHABLE_KEY=pk_live_...
+STRIPE_LIVE_WEBHOOK_SECRET=whsec_...     # the live webhook's own secret
+FRONTEND_URL=http://localhost:3000       # checkout success/cancel + portal return
 BACKEND_URL=http://localhost:8000
 ```
+
+**Which company uses which mode.** The demo companies the admin's Test data page adds (any company a
+`DemoSnapshot` was made from) always use TEST mode: test cards only, nothing charged. Every other company uses
+LIVE mode once live keys are set, and test mode until then. Both run at the same time. Every Stripe call passes the
+key of its company's mode; a plan keeps a Price in each mode (`AgentPlan.stripe_ids(mode)`); the one webhook URL
+takes both modes (the secret that verifies an event says its mode) and never lets a test event change a live
+company; a checkout session's id (`cs_test_…` / `cs_live_…`) says which key can read it.
+
+The older single set (`STRIPE_SECRET_KEY`, `STRIPE_PUBLISHABLE_KEY`, `STRIPE_WEBHOOK_SECRET`) still works: it fills
+the mode its secret key belongs to.
+
+When a demo company is added, it gets fresh test subscriptions on Stripe's test card (`core/stripe_demo.py`);
+removing it deletes its test customer. After the test keys move to another Stripe account, run
+`manage.py demo_stripe_billing --commit` for the demo companies already loaded.
 
 Two traps:
 
@@ -173,14 +192,16 @@ row can still own the Price a live subscription bills against.
 ## Going live
 
 Test and live are entirely separate object spaces. A `cus_`, `sub_` or `price_`
-created with test keys does not exist under live keys.
+created with test keys does not exist under live keys. With per-company modes nothing has to be cleared: real
+companies simply start using live mode, and the demo companies stay on test.
 
 ```bash
-# 1. swap all three keys in .env to their live values, then:
-python manage.py clear_test_stripe_ids            # dry run
-python manage.py clear_test_stripe_ids --commit   # null out test-mode ids
-python manage.py sync_stripe_plans                # recreate Products + Prices live
+# 1. add STRIPE_LIVE_SECRET_KEY / _PUBLISHABLE_KEY / _WEBHOOK_SECRET to .env, restart, then:
+python manage.py sync_stripe_plans --mode live    # create the live Products + Prices
 ```
+
+A real company that held test-mode subscriptions before (Laskon's own "sales" account did) gets its agents made
+complimentary first: `python manage.py make_complimentary --company sales --commit`.
 
 Then, in the live dashboard:
 
