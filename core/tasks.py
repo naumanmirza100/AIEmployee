@@ -151,8 +151,9 @@ def reconcile_stripe_subscriptions(full=False):
         logging.getLogger('alerts').error(
             'Stripe sync had to correct %s subscription(s) that a webhook should have updated. '
             'Stripe events are probably not reaching this server: check that the webhook '
-            'destination exists in the Stripe dashboard and that STRIPE_WEBHOOK_SECRET is set '
-            '(docs/STRIPE.md). The subscriptions themselves are right again.',
+            'destination exists in the Stripe dashboard (one per mode, test and live) and that '
+            'STRIPE_TEST_WEBHOOK_SECRET / STRIPE_LIVE_WEBHOOK_SECRET are set (docs/STRIPE.md). '
+            'The subscriptions themselves are right again.',
             stats['missed'], extra={'alert_key': 'stripe-webhooks-missing'})
     return 'Stripe reconcile ({}): checked {checked}, corrected {corrected}, failed {failed}'.format(
         'all' if full else 'due', **stats)
