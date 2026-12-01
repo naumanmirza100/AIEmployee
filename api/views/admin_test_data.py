@@ -59,8 +59,9 @@ def _start(run):
 def test_data_overview(request):
     busy = _busy()
     last = DemoDataRun.objects.first()
+    from core import stripe_mode
     return Response({'status': 'success', 'snapshots': overview(), 'running': _run_payload(busy),
-                     'last': _run_payload(last)})
+                     'last': _run_payload(last), 'stripe': stripe_mode.status()})
 
 
 @api_view(['POST'])

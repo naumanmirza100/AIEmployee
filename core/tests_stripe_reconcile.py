@@ -13,6 +13,7 @@ from django.test import TestCase
 from django.utils import timezone
 
 from api.views import module_purchase
+from core import stripe_testing
 from core.models import Company, CompanyModulePurchase
 from core.tasks import reconcile_stripe_subscriptions as reconcile_task
 
@@ -29,9 +30,7 @@ class StripeReconcileTests(TestCase):
     def setUp(self):
         self.company = Company.objects.create(name='Acme', email='acme@test.local')
         self.now = timezone.now().replace(microsecond=0)        # Stripe's times are whole seconds
-        key = mock.patch.object(module_purchase.stripe, 'api_key', 'sk_test_' + 'x' * 24)   # made up
-        key.start()
-        self.addCleanup(key.stop)
+        stripe_testing.use(self, stripe_testing.STRIPE_TEST_ONLY)     # made-up keys
 
     def bought(self, module, sub_id, period_end, **fields):
         return CompanyModulePurchase.objects.create(
@@ -42,7 +41,7 @@ class StripeReconcileTests(TestCase):
         """Fake Stripe: returns the given subscriptions by id, raises for any other."""
         known = {s['id']: s for s in subscriptions}
 
-        def retrieve(sub_id):
+        def retrieve(sub_id, **kwargs):
             if sub_id not in known:
                 raise RuntimeError(f'No such subscription: {sub_id}')
             return known[sub_id]
@@ -141,7 +140,7 @@ class StripeReconcileTests(TestCase):
     def test_nothing_happens_when_stripe_is_not_set_up(self):
         self.bought('hr_agent', 'sub_x', self.now - timedelta(hours=3))
         stripe = self.stripe_says(at_stripe('sub_x'))
-        with mock.patch.object(module_purchase.stripe, 'api_key', 'sk_test_placeholder'):
+        with self.settings(**stripe_testing.STRIPE_OFF):
             stats = module_purchase.reconcile_stripe_subscriptions()
         stripe.assert_not_called()
         self.assertEqual(stats['checked'], 0)
@@ -210,7 +209,7 @@ class InvoicePaidTests(TestCase):
         return self.purchase
 
     def test_paying_a_renewal_keeps_the_agent_open(self):
-        self.stripe_answers(lambda sub_id: at_stripe(sub_id, period_end=self.next_month))
+        self.stripe_answers(lambda sub_id, **kw: at_stripe(sub_id, period_end=self.next_month))
         purchase = self.paid(self.renewal_invoice())
         self.assertTrue(purchase.is_active())
         self.assertEqual(purchase.current_period_end, self.next_month)
@@ -218,7 +217,7 @@ class InvoicePaidTests(TestCase):
     def test_it_takes_the_new_period_from_stripe_when_ours_is_stale(self):
         self.purchase.current_period_end = self.renewed_at        # the rollover event never reached us
         self.purchase.save()
-        self.stripe_answers(lambda sub_id: at_stripe(sub_id, period_end=self.next_month))
+        self.stripe_answers(lambda sub_id, **kw: at_stripe(sub_id, period_end=self.next_month))
         purchase = self.paid(self.renewal_invoice(lines=False))
         self.assertEqual(purchase.current_period_end, self.next_month)
         self.assertTrue(purchase.is_active())
@@ -238,14 +237,14 @@ class InvoicePaidTests(TestCase):
 
     def test_an_old_invoice_settled_late_does_not_shorten_access(self):
         last_month = self.renewed_at
-        self.stripe_answers(lambda sub_id: at_stripe(sub_id, period_end=last_month))
+        self.stripe_answers(lambda sub_id, **kw: at_stripe(sub_id, period_end=last_month))
         purchase = self.paid(self.renewal_invoice(lines=False))
         self.assertEqual(purchase.current_period_end, self.next_month)
 
     def test_a_payment_that_clears_after_failing_reopens_the_agent(self):
         self.purchase.status = 'past_due'
         self.purchase.save()
-        self.stripe_answers(lambda sub_id: at_stripe(sub_id, period_end=self.next_month))
+        self.stripe_answers(lambda sub_id, **kw: at_stripe(sub_id, period_end=self.next_month))
         purchase = self.paid(self.renewal_invoice())
         self.assertEqual(purchase.status, 'active')
         self.assertTrue(purchase.is_active())

@@ -2908,13 +2908,32 @@ class AgentPlan(models.Model):
     price_usd = models.DecimalField(max_digits=10, decimal_places=2, default=0)
     is_active = models.BooleanField(default=True, help_text='Only active plans are shown to companies.')
     sort_order = models.PositiveIntegerField(default=0)
-    # Stripe product/price references (synced on app startup)
+    # Stripe product/price references, one pair per Stripe mode (core/stripe_mode.py). Test mode and live mode are
+    # separate object spaces, so a plan has a Price in each. The first pair predates live mode and holds test ids.
     stripe_product_id = models.CharField(max_length=255, null=True, blank=True,
-                                          help_text="Stripe Product ID (auto-synced)")
+                                          help_text="Stripe TEST-mode Product ID (auto-synced)")
     stripe_price_id = models.CharField(max_length=255, null=True, blank=True,
-                                        help_text="Stripe Price ID (auto-synced)")
+                                        help_text="Stripe TEST-mode Price ID (auto-synced)")
+    stripe_live_product_id = models.CharField(max_length=255, null=True, blank=True,
+                                               help_text="Stripe LIVE-mode Product ID (auto-synced)")
+    stripe_live_price_id = models.CharField(max_length=255, null=True, blank=True,
+                                             help_text="Stripe LIVE-mode Price ID (auto-synced)")
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
+
+    def stripe_ids(self, mode):
+        """(product_id, price_id) in Stripe mode 'test' or 'live'."""
+        if mode == 'live':
+            return self.stripe_live_product_id, self.stripe_live_price_id
+        return self.stripe_product_id, self.stripe_price_id
+
+    def set_stripe_ids(self, mode, product_id, price_id):
+        """Set the pair for `mode`; returns the field names, for save(update_fields=...)."""
+        if mode == 'live':
+            self.stripe_live_product_id, self.stripe_live_price_id = product_id, price_id
+            return ['stripe_live_product_id', 'stripe_live_price_id']
+        self.stripe_product_id, self.stripe_price_id = product_id, price_id
+        return ['stripe_product_id', 'stripe_price_id']
 
     class Meta:
         ordering = ['agent_name', 'sort_order', 'duration_days']

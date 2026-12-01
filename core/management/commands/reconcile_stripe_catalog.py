@@ -29,29 +29,36 @@ class Command(BaseCommand):
             '--commit', action='store_true',
             help='Adopt unambiguous drift into AgentPlan. Without this, report only.',
         )
+        parser.add_argument('--mode', choices=['test', 'live'],
+                            help='Only this Stripe mode. Default: every mode that has keys.')
 
     def handle(self, *args, **opts):
-        commit = opts['commit']
-
-        secret = getattr(settings, 'STRIPE_SECRET_KEY', None)
-        if not secret or secret == 'sk_test_placeholder':
+        from core import stripe_mode
+        modes = [m for m in ([opts['mode']] if opts.get('mode') else stripe_mode.MODES) if stripe_mode.configured(m)]
+        if not modes:
             self.stdout.write(self.style.ERROR('Stripe is not configured.'))
             return
-        stripe.api_key = secret
+        for mode in modes:
+            self.stdout.write(self.style.MIGRATE_HEADING(f'\n=== Stripe {mode} mode ==='))
+            self._one(mode, opts['commit'])
 
+    def _one(self, mode, commit):
+        from core import stripe_mode
         from core.stripe_sync import adopt_stripe_price
+        key = stripe_mode.secret_key(mode)
 
         drift, ambiguous, unlinked, broken = [], [], [], []
 
         plans = AgentPlan.objects.filter(is_active=True).order_by('agent_name', 'billing_interval')
         for plan in plans:
-            if not plan.stripe_price_id:
+            product_id, price_id = plan.stripe_ids(mode)
+            if not price_id:
                 unlinked.append(plan)
                 continue
 
             # Does the linked Price still exist and still say what we think?
             try:
-                price = stripe.Price.retrieve(plan.stripe_price_id)
+                price = stripe.Price.retrieve(price_id, api_key=key)
             except stripe.error.InvalidRequestError:
                 broken.append((plan, 'linked Price no longer exists in Stripe'))
                 continue
@@ -67,11 +74,11 @@ class Command(BaseCommand):
 
             # More than one active Price on this Product for this interval means a
             # human added one in the dashboard alongside ours.
-            if plan.stripe_product_id:
+            if product_id:
                 try:
                     others = [
                         p for p in stripe.Price.list(
-                            product=plan.stripe_product_id, active=True, limit=100,
+                            product=product_id, active=True, limit=100, api_key=key,
                         ).auto_paging_iter()
                         if (p.get('recurring') or {}).get('interval') == plan.billing_interval
                     ]
@@ -137,7 +144,7 @@ class Command(BaseCommand):
             # notify=False: this command already prints everything it refused, and a
             # single run can hit the same refusal for many plans — sending an admin
             # notification per row would bury the alerts the webhook path raises.
-            result = adopt_stripe_price(price, notify=False)
+            result = adopt_stripe_price(price, notify=False, mode=mode)
             self.stdout.write(f'  {plan.agent_name} {plan.billing_interval}: {result}')
             if result == 'adopted':
                 adopted += 1

@@ -11,6 +11,7 @@ Subscription lifecycle:
 Stripe is the source of truth for billing state.  Local DB stores/synchronizes
 relevant Stripe information via webhooks.
 """
+import contextvars
 import logging
 from datetime import datetime, timedelta, timezone as dt_timezone
 from django.conf import settings
@@ -29,6 +30,7 @@ import stripe
 
 from api.authentication import CompanyUserTokenAuthentication
 from api.permissions import IsCompanyUserOnly
+from core import stripe_mode
 from core.models import (
     CompanyUser, CompanyModulePurchase, Company, AgentPlan,
     MODULE_DISPLAY_NAMES,
@@ -36,7 +38,32 @@ from core.models import (
 
 logger = logging.getLogger(__name__)
 
-stripe.api_key = getattr(settings, 'STRIPE_SECRET_KEY', None)
+# Since 1 Dec 2026 each company has its own Stripe mode (core/stripe_mode.py): the Test data page's demo companies
+# use test mode, everyone else live mode. There is no global key any more: every call passes the key for the company
+# it is about (`_key`), and a webhook event only touches a company of its own mode (`_event_is_for`).
+_EVENT_MODE = contextvars.ContextVar('stripe_event_mode', default=None)
+
+NOT_SET_UP = 'Payments are not set up yet. Please try again later or contact support.'
+
+
+def _key(company):
+    """The Stripe secret key for this company's mode ('' when Stripe is off for it)."""
+    return stripe_mode.key_for(company)
+
+
+def _event_is_for(company):
+    """While a webhook event is handled: is it from this company's own Stripe mode?
+
+    A test-mode event must never change a live company (or the other way round). Outside a webhook there is no event,
+    and it is always True."""
+    event_mode = _EVENT_MODE.get()
+    if event_mode is None or company is None:
+        return True
+    if stripe_mode.mode_for(company) == event_mode:
+        return True
+    logger.warning('Ignoring a Stripe %s-mode event for company %s, which uses %s mode.',
+                   event_mode, company.pk, stripe_mode.mode_for(company))
+    return False
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -50,7 +77,6 @@ def _serialize_plan(p):
         'price_usd': float(p.price_usd),
         'label': p.display_label,
         'billing_interval': p.billing_interval,
-        'stripe_price_id': p.stripe_price_id,
     }
 
 
@@ -91,10 +117,13 @@ MODULE_PRICES = {
 
 
 def _ensure_stripe_customer(company):
-    """Find or create a Stripe Customer for the company.  Stores the ID on the Company."""
+    """Find or create a Stripe Customer for the company, in its own Stripe mode.  Stores the ID on the Company.
+
+    A stored id the mode's account doesn't know (deleted in the dashboard, or made in the other mode) is replaced."""
+    key = _key(company)
     if company.stripe_customer_id:
         try:
-            stripe.Customer.retrieve(company.stripe_customer_id)
+            stripe.Customer.retrieve(company.stripe_customer_id, api_key=key)
             return company.stripe_customer_id
         except stripe.error.InvalidRequestError:
             pass  # deleted in dashboard; recreate
@@ -103,6 +132,7 @@ def _ensure_stripe_customer(company):
         name=company.name,
         email=getattr(company, 'email', None) or '',
         metadata={'company_id': str(company.id), 'source': 'platform'},
+        api_key=key,
     )
     company.stripe_customer_id = customer.id
     company.save(update_fields=['stripe_customer_id'])
@@ -553,7 +583,7 @@ def _refuse_checkout_if_still_subscribed(purchase):
     """
     display = purchase.get_module_name_display()
     try:
-        subscription = stripe.Subscription.retrieve(purchase.stripe_subscription_id)
+        subscription = stripe.Subscription.retrieve(purchase.stripe_subscription_id, api_key=_key(purchase.company))
     except stripe.error.InvalidRequestError as exc:
         if getattr(exc, 'code', None) == 'resource_missing' or getattr(exc, 'http_status', None) == 404:
             return None             # Stripe has no such subscription: nothing to double
@@ -608,14 +638,17 @@ def create_checkout_session(request):
     Creates/retrieves a Stripe Customer for the company.
     """
     try:
-        if not stripe.api_key or stripe.api_key == 'sk_test_placeholder':
-            return Response({
-                'status': 'error',
-                'message': 'Stripe is not configured. Set STRIPE_SECRET_KEY in .env.',
-            }, status=status.HTTP_503_SERVICE_UNAVAILABLE)
-
         company_user = request.user
         company = company_user.company
+        key = _key(company)
+        if not key:
+            logger.error('Checkout: no Stripe keys for company %s (mode %s).', company.pk, stripe_mode.mode_for(company))
+            return Response({
+                'status': 'error',
+                'message': NOT_SET_UP,
+            }, status=status.HTTP_503_SERVICE_UNAVAILABLE)
+        mode = stripe_mode.mode_for(company)
+
         module_name = request.data.get('module_name')
         if not module_name:
             return Response({
@@ -676,7 +709,8 @@ def create_checkout_session(request):
                 'message': 'Please choose a plan before subscribing.',
             }, status=status.HTTP_400_BAD_REQUEST)
 
-        if not plan.stripe_price_id:
+        price_id = plan.stripe_ids(mode)[1]
+        if not price_id:
             return Response({
                 'status': 'error',
                 'message': 'This plan is not yet configured for Stripe billing. Please try again later.',
@@ -692,7 +726,7 @@ def create_checkout_session(request):
             mode='subscription',
             customer=customer_id,
             line_items=[{
-                'price': plan.stripe_price_id,
+                'price': price_id,
                 'quantity': 1,
             }],
             metadata={
@@ -704,6 +738,7 @@ def create_checkout_session(request):
             },
             success_url=f'{frontend_url}/module-purchase-success?session_id={{CHECKOUT_SESSION_ID}}',
             cancel_url=f'{frontend_url}/',
+            api_key=key,
         )
 
         return Response({
@@ -773,6 +808,12 @@ def _stripe_map_status(stripe_status):
     return mapping.get(stripe_status, 'past_due')
 
 
+def _company_of(metadata):
+    """The Company a checkout's metadata names, or None."""
+    company_id = str((metadata or {}).get('company_id') or '')
+    return Company.objects.filter(pk=int(company_id)).first() if company_id.isdigit() else None
+
+
 def _handle_checkout_completed(session):
     """Handle checkout.session.completed for module subscriptions."""
     metadata = session.get('metadata') or {}
@@ -781,12 +822,16 @@ def _handle_checkout_completed(session):
         _handle_key_request_payment(metadata)
         return
 
+    company = _company_of(metadata)
+    if not _event_is_for(company):
+        return
+
     # Module subscription — retrieve the subscription object
     subscription_id = session.get('subscription')
     subscription = None
     if subscription_id:
         try:
-            subscription = stripe.Subscription.retrieve(subscription_id)
+            subscription = stripe.Subscription.retrieve(subscription_id, api_key=_key(company))
         except stripe.error.StripeError as exc:
             logger.warning('Could not retrieve subscription %s: %s', subscription_id, exc)
 
@@ -801,6 +846,8 @@ def _handle_key_request_payment(metadata):
         from core.models import KeyRequest
         request_id = metadata.get('request_id')
         req = KeyRequest.objects.get(pk=int(request_id), status='payment_pending')
+        if not _event_is_for(req.company):
+            return
         total = float((req.key_cost_snapshot or 0) + (req.service_charge_snapshot or 0))
         req.status = 'payment_received'
         req.amount_paid = total
@@ -840,6 +887,9 @@ def _handle_subscription_updated(subscription):
             'likely superseded by a newer subscription for the same agent.',
             stripe_sub_id, display, stripe_status,
         )
+        return
+
+    if not _event_is_for(purchase.company):
         return
 
     # A comped row can still carry the id of the subscription it used to have.
@@ -911,6 +961,9 @@ def _handle_subscription_deleted(subscription):
         logger.warning('Webhook subscription.deleted: no local purchase for sub %s', stripe_sub_id)
         return
 
+    if not _event_is_for(purchase.company):
+        return
+
     # See _handle_subscription_updated: a comped row keeps its old subscription id,
     # and the deletion of that dead subscription must not revoke granted access.
     if purchase.is_complimentary:
@@ -948,7 +1001,7 @@ def _handle_subscription_deleted(subscription):
         )
 
 
-def _paid_period(invoice, stripe_sub_id):
+def _paid_period(invoice, stripe_sub_id, company=None):
     """The period a paid invoice buys: (start, end), or (None, None).
 
     NOT the invoice's own period_start / period_end. For a subscription invoice
@@ -958,7 +1011,7 @@ def _paid_period(invoice, stripe_sub_id):
     if Stripe cannot be reached, the invoice's lines carry the period paid for.
     """
     try:
-        start, end = _extract_period(stripe.Subscription.retrieve(stripe_sub_id))
+        start, end = _extract_period(stripe.Subscription.retrieve(stripe_sub_id, api_key=_key(company)))
         if end:
             return start, end
     except Exception as exc:
@@ -981,14 +1034,14 @@ def _handle_invoice_paid(invoice):
     purchase = CompanyModulePurchase.objects.filter(
         stripe_subscription_id=stripe_sub_id,
     ).first()
-    if not purchase:
+    if not purchase or not _event_is_for(purchase.company):
         return
 
     update_fields = ['updated_at']
 
     # A payment only ever extends access: an old invoice settled late must not
     # pull the end date back.
-    ps, pe = _paid_period(invoice, stripe_sub_id)
+    ps, pe = _paid_period(invoice, stripe_sub_id, purchase.company)
     if pe and (purchase.current_period_end is None or pe > purchase.current_period_end):
         purchase.current_period_end = pe
         update_fields.append('current_period_end')
@@ -1070,7 +1123,7 @@ def _handle_invoice_payment_failed(invoice):
     purchase = CompanyModulePurchase.objects.filter(
         stripe_subscription_id=stripe_sub_id,
     ).first()
-    if not purchase:
+    if not purchase or not _event_is_for(purchase.company):
         return
 
     if purchase.status == 'active':
@@ -1096,7 +1149,7 @@ def _handle_invoice_action_required(invoice):
     purchase = CompanyModulePurchase.objects.filter(
         stripe_subscription_id=stripe_sub_id,
     ).first()
-    if not purchase:
+    if not purchase or not _event_is_for(purchase.company):
         return
 
     display = purchase.get_module_name_display()
@@ -1133,7 +1186,7 @@ def reconcile_stripe_subscriptions(only_due=True):
     corrections a webhook had clearly had time to make.
     """
     stats = {'checked': 0, 'corrected': 0, 'missed': 0, 'failed': 0}
-    if not stripe.api_key or stripe.api_key == 'sk_test_placeholder':
+    if not stripe_mode.configured_modes():
         return stats
 
     now = timezone.now()
@@ -1146,10 +1199,13 @@ def reconcile_stripe_subscriptions(only_due=True):
             Q(current_period_end__lt=now) | Q(current_period_end__isnull=True) | Q(status='past_due'))
 
     for purchase in purchases:
+        key = _key(purchase.company)
+        if not key:
+            continue                      # Stripe is off for this company's mode
         before = (purchase.status, purchase.current_period_end, purchase.cancel_at_period_end)
         stats['checked'] += 1
         try:
-            subscription = stripe.Subscription.retrieve(purchase.stripe_subscription_id)
+            subscription = stripe.Subscription.retrieve(purchase.stripe_subscription_id, api_key=key)
             with transaction.atomic():
                 if subscription.get('status') == 'canceled':
                     _handle_subscription_deleted(subscription)
@@ -1186,7 +1242,7 @@ def _handle_price_changed(price):
     """
     from core.stripe_sync import adopt_stripe_price
 
-    result = adopt_stripe_price(price)
+    result = adopt_stripe_price(price, mode=_EVENT_MODE.get())
     if result == 'adopted':
         logger.info('Adopted dashboard price change %s', price.get('id'))
     elif result == 'ambiguous':
@@ -1221,26 +1277,39 @@ def stripe_webhook(request):
 
     payload = request.body
     sig_header = request.META.get('HTTP_STRIPE_SIGNATURE', '')
-    webhook_secret = getattr(settings, 'STRIPE_WEBHOOK_SECRET', None) or ''
-    if not webhook_secret or webhook_secret == 'whsec_placeholder':
+    # One endpoint, two Stripe modes: the test and the live webhook each sign with their own secret. The secret that
+    # verifies the event says which mode it is from.
+    secrets = [(m, stripe_mode.webhook_secret(m)) for m in stripe_mode.MODES if stripe_mode.webhook_secret(m)]
+    if not secrets:
         # Loud, not a debug aside: with no secret every event is rejected, so
         # renewals, cancellations and failed payments never reach the database
         # and every subscriber silently keeps access forever.
         logger.error(
-            'STRIPE_WEBHOOK_SECRET is not set — rejecting Stripe webhook. Subscription '
+            'No Stripe webhook secret is set — rejecting Stripe webhook. Subscription '
             'renewals, cancellations and payment failures are NOT being synced. Set '
-            'STRIPE_WEBHOOK_SECRET in .env and register the endpoint in Stripe.'
+            'STRIPE_TEST_WEBHOOK_SECRET / STRIPE_LIVE_WEBHOOK_SECRET in .env and register the endpoint in Stripe.'
         )
         return JsonResponse({'error': 'Webhook not configured'}, status=503)
 
-    try:
-        event = stripe.Webhook.construct_event(payload, sig_header, webhook_secret)
-    except ValueError as e:
-        logger.warning('Stripe webhook invalid payload: %s', e)
-        return JsonResponse({'error': 'Invalid payload'}, status=400)
-    except stripe.error.SignatureVerificationError as e:
-        logger.warning('Stripe webhook signature verification failed: %s', e)
+    event, event_mode = None, None
+    for mode, webhook_secret in secrets:
+        try:
+            event = stripe.Webhook.construct_event(payload, sig_header, webhook_secret)
+            event_mode = mode
+            break
+        except ValueError as e:
+            logger.warning('Stripe webhook invalid payload: %s', e)
+            return JsonResponse({'error': 'Invalid payload'}, status=400)
+        except stripe.error.SignatureVerificationError:
+            continue
+    if event is None:
+        logger.warning('Stripe webhook signature verification failed for every configured secret.')
         return JsonResponse({'error': 'Invalid signature'}, status=400)
+    # Stripe stamps every event with its mode; it must agree with the secret that verified it.
+    if bool(event.get('livemode')) != (event_mode == stripe_mode.LIVE):
+        logger.error('Stripe event %s says livemode=%s but was signed with the %s secret; refused.',
+                     event.get('id'), event.get('livemode'), event_mode)
+        return JsonResponse({'error': 'Mode mismatch'}, status=400)
 
     event_id = event.get('id')
     event_type = event['type']
@@ -1280,10 +1349,14 @@ def stripe_webhook(request):
         # part-way leaves its earlier writes committed, and since the claim is then
         # released for Stripe to retry, those writes happen AGAIN — which is how a
         # single failed payment could notify every company user twice.
-        with transaction.atomic():
-            handler(event_data)
-            log_row.processed_at = timezone.now()
-            log_row.save(update_fields=['processed_at'])
+        token = _EVENT_MODE.set(event_mode)
+        try:
+            with transaction.atomic():
+                handler(event_data)
+                log_row.processed_at = timezone.now()
+                log_row.save(update_fields=['processed_at'])
+        finally:
+            _EVENT_MODE.reset(token)
     except Exception as exc:
         # Drop the claim so Stripe's retry can have another go — otherwise a
         # transient failure would be permanently deduped away as "handled". The
@@ -1315,13 +1388,18 @@ def verify_session(request):
             {'status': 'error', 'message': 'session_id is required'},
             status=status.HTTP_400_BAD_REQUEST,
         )
-    if not stripe.api_key or stripe.api_key == 'sk_test_placeholder':
+    # The session id carries its mode (cs_test_… / cs_live_…), and so says which key can read it.
+    mode = stripe_mode.mode_of_session_id(session_id)
+    if not mode:
+        return Response({'status': 'error', 'message': 'Invalid session.'}, status=status.HTTP_400_BAD_REQUEST)
+    key = stripe_mode.secret_key(mode)
+    if not key:
         return Response(
             {'status': 'error', 'message': 'Stripe is not configured.'},
             status=status.HTTP_503_SERVICE_UNAVAILABLE,
         )
     try:
-        session = stripe.checkout.Session.retrieve(session_id)
+        session = stripe.checkout.Session.retrieve(session_id, api_key=key)
     except stripe.error.InvalidRequestError as e:
         logger.warning('Verify session invalid request: %s', e)
         return Response(
@@ -1344,12 +1422,20 @@ def verify_session(request):
     raw = getattr(session, 'metadata', None) or {}
     metadata = dict(raw) if raw else {}
 
+    # A session from the other mode than the company's own never activates anything: a test card must not buy a
+    # live company an agent.
+    company = _company_of(metadata)
+    if company is None or stripe_mode.mode_for(company) != mode:
+        logger.warning('Verify session %s: %s-mode session for company %s refused.',
+                       session_id, mode, metadata.get('company_id'))
+        return Response({'status': 'error', 'message': 'Invalid session.'}, status=status.HTTP_400_BAD_REQUEST)
+
     # For subscription checkouts, retrieve the subscription
     subscription = None
     subscription_id = session.get('subscription')
     if subscription_id:
         try:
-            subscription = stripe.Subscription.retrieve(subscription_id)
+            subscription = stripe.Subscription.retrieve(subscription_id, api_key=key)
         except stripe.error.StripeError as exc:
             logger.warning('Verify session: could not retrieve subscription %s: %s', subscription_id, exc)
 
@@ -1413,9 +1499,14 @@ def cancel_subscription(request, module_name):
             }, status=status.HTTP_400_BAD_REQUEST)
 
         # Tell Stripe to cancel at period end
+        key = _key(company)
+        if not key:
+            return Response({'status': 'error', 'message': NOT_SET_UP},
+                            status=status.HTTP_503_SERVICE_UNAVAILABLE)
         stripe.Subscription.modify(
             purchase.stripe_subscription_id,
             cancel_at_period_end=True,
+            api_key=key,
         )
         purchase.cancel_at_period_end = True
         purchase.save(update_fields=['cancel_at_period_end', 'updated_at'])
@@ -1480,9 +1571,14 @@ def reactivate_subscription(request, module_name):
                 'message': 'Subscription is not scheduled for cancellation.',
             }, status=status.HTTP_400_BAD_REQUEST)
 
+        key = _key(company)
+        if not key:
+            return Response({'status': 'error', 'message': NOT_SET_UP},
+                            status=status.HTTP_503_SERVICE_UNAVAILABLE)
         stripe.Subscription.modify(
             purchase.stripe_subscription_id,
             cancel_at_period_end=False,
+            api_key=key,
         )
         purchase.cancel_at_period_end = False
         purchase.save(update_fields=['cancel_at_period_end', 'updated_at'])
@@ -1527,14 +1623,16 @@ def billing_overview(request):
     reimplement: billing address, tax IDs and the full receipt archive.
 
     `publishable_key` rides along in the response rather than being baked into the
-    frontend build, so it can never drift out of test/live sync with
-    STRIPE_SECRET_KEY (see the clear_test_stripe_ids management command, which
-    exists to support exactly that cutover).
+    frontend build, so it is always the one for this company's own Stripe mode
+    (core/stripe_mode.py): a demo company's card dialog is in test mode, everyone
+    else's in live mode. `stripe_mode` says which.
     """
     try:
         company = request.user.company
 
-        publishable_key = getattr(settings, 'STRIPE_PUBLISHABLE_KEY', None) or None
+        publishable_key = stripe_mode.publishable_key_for(company) or None
+        key = _key(company)
+        mode = stripe_mode.mode_for(company)
 
         if not company.stripe_customer_id:
             # No customer yet, but the card dialog still needs the key: a company
@@ -1544,7 +1642,7 @@ def billing_overview(request):
                 'status': 'success',
                 'has_billing': False,
                 'subscriptions': [], 'invoices': [], 'payment_method': None,
-                'publishable_key': publishable_key,
+                'publishable_key': publishable_key, 'stripe_mode': mode,
             }, status=status.HTTP_200_OK)
 
         purchases = {
@@ -1557,8 +1655,10 @@ def billing_overview(request):
         stripe_ok = True
 
         try:
+            if not key:
+                raise stripe.error.AuthenticationError('No Stripe keys for this company\'s mode.')
             for sub in stripe.Subscription.list(
-                customer=company.stripe_customer_id, status='all', limit=100,
+                customer=company.stripe_customer_id, status='all', limit=100, api_key=key,
             ).auto_paging_iter():
                 purchase = purchases.get(sub.get('id'))
                 start, end = _extract_period(sub)
@@ -1579,7 +1679,7 @@ def billing_overview(request):
                 })
 
             for inv in stripe.Invoice.list(
-                customer=company.stripe_customer_id, limit=24,
+                customer=company.stripe_customer_id, limit=24, api_key=key,
             ).auto_paging_iter():
                 invoices.append({
                     'id': inv.get('id'),
@@ -1594,14 +1694,14 @@ def billing_overview(request):
                     'invoice_pdf': inv.get('invoice_pdf'),
                 })
 
-            customer = stripe.Customer.retrieve(company.stripe_customer_id)
+            customer = stripe.Customer.retrieve(company.stripe_customer_id, api_key=key)
             default_pm = (customer.get('invoice_settings') or {}).get('default_payment_method')
             pm = None
             if default_pm:
-                pm = stripe.PaymentMethod.retrieve(default_pm)
+                pm = stripe.PaymentMethod.retrieve(default_pm, api_key=key)
             else:
                 cards = stripe.PaymentMethod.list(
-                    customer=company.stripe_customer_id, type='card', limit=1,
+                    customer=company.stripe_customer_id, type='card', limit=1, api_key=key,
                 )
                 pm = cards.data[0] if cards.data else None
             if pm:
@@ -1644,6 +1744,7 @@ def billing_overview(request):
             'invoices': invoices,
             'payment_method': payment_method,
             'publishable_key': publishable_key,
+            'stripe_mode': mode,
         }, status=status.HTTP_200_OK)
 
     except Exception as e:
@@ -1676,9 +1777,14 @@ def create_billing_portal(request):
 
         frontend_url = (getattr(settings, 'FRONTEND_URL', None) or '').rstrip('/')
 
+        key = _key(company)
+        if not key:
+            return Response({'status': 'error', 'message': NOT_SET_UP},
+                            status=status.HTTP_503_SERVICE_UNAVAILABLE)
         session = stripe.billing_portal.Session.create(
             customer=company.stripe_customer_id,
             return_url=f'{frontend_url}/company/dashboard/billing',
+            api_key=key,
         )
 
         return Response({
@@ -1741,6 +1847,10 @@ def create_setup_intent(request):
     """
     try:
         company = request.user.company
+        key = _key(company)
+        if not key:
+            return Response({'status': 'error', 'message': NOT_SET_UP},
+                            status=status.HTTP_503_SERVICE_UNAVAILABLE)
         customer_id = _ensure_stripe_customer(company)
 
         intent = stripe.SetupIntent.create(
@@ -1748,6 +1858,7 @@ def create_setup_intent(request):
             payment_method_types=['card'],
             usage='off_session',
             metadata={'company_id': str(company.id), 'source': 'billing_tab'},
+            api_key=key,
         )
 
         return Response({
@@ -1799,9 +1910,14 @@ def set_default_payment_method(request):
                 'message': 'No Stripe customer found for this company.',
             }, status=status.HTTP_400_BAD_REQUEST)
 
+        key = _key(company)
+        if not key:
+            return Response({'status': 'error', 'message': NOT_SET_UP},
+                            status=status.HTTP_503_SERVICE_UNAVAILABLE)
+
         # The id arrives from the browser, so confirm Stripe actually attached it to
         # THIS customer before pointing any subscription at it.
-        pm = stripe.PaymentMethod.retrieve(payment_method_id)
+        pm = stripe.PaymentMethod.retrieve(payment_method_id, api_key=key)
         if pm.get('customer') != company.stripe_customer_id:
             logger.warning(
                 'Company %s tried to set payment method %s owned by customer %s',
@@ -1816,16 +1932,17 @@ def set_default_payment_method(request):
         stripe.Customer.modify(
             company.stripe_customer_id,
             invoice_settings={'default_payment_method': payment_method_id},
+            api_key=key,
         )
 
         # 2. Subscription-level default — everything already running.
         billable = {'active', 'trialing', 'past_due', 'unpaid'}
         updated = 0
         for sub in stripe.Subscription.list(
-            customer=company.stripe_customer_id, status='all', limit=100,
+            customer=company.stripe_customer_id, status='all', limit=100, api_key=key,
         ).auto_paging_iter():
             if sub.get('status') in billable:
-                stripe.Subscription.modify(sub['id'], default_payment_method=payment_method_id)
+                stripe.Subscription.modify(sub['id'], default_payment_method=payment_method_id, api_key=key)
                 updated += 1
 
         logger.info('Company %s set default payment method %s on %d subscription(s)',

@@ -17,6 +17,7 @@ demo's mailboxes, CRM connections and campaigns switched off, so nothing is emai
 from __future__ import annotations
 
 import json
+import logging
 import secrets
 import string
 import zlib
@@ -30,6 +31,8 @@ from django.core import serializers
 from django.core.serializers.json import DjangoJSONEncoder
 from django.db import connection, models, transaction
 from django.utils import timezone
+
+logger = logging.getLogger(__name__)
 
 #: The platform's own setup and the public site's content: kept by the sweep, never part of a company.
 PLATFORM_MODELS = {
@@ -386,6 +389,21 @@ def loaded_company(snap):
     return Company.objects.filter(pk=snap.company_pk, name=snap.company_name).first()
 
 
+def _demo_billing(run, snap, done, total) -> None:
+    """After a demo company is added: fresh Stripe TEST subscriptions for its agents (core/stripe_demo.py).
+
+    Stripe is outside the database, so a failure here is logged and never undoes the load."""
+    company = loaded_company(snap)
+    if company is None:
+        return
+    _progress(run, done, total, f'{snap.company_name}: test-mode billing')
+    try:
+        from core.stripe_demo import refresh_billing
+        refresh_billing(company)
+    except Exception:  # noqa: BLE001
+        logger.warning('Stripe test billing for %s was not set up', snap.company_name, exc_info=True)
+
+
 def run_job(run_id: int) -> None:
     """The background work behind the Test data page's buttons (DemoDataRun.action 'load' or 'remove')."""
     from core.models import DemoDataRun, DemoSnapshot
@@ -402,6 +420,7 @@ def run_job(run_id: int) -> None:
             done = 0
             for snap in todo:
                 done = load_snapshot(snap, run, done_before=done, total=total)
+                _demo_billing(run, snap, done, total)
         else:
             graphs = [(s, company_graph(c)) for s in snaps if (c := loaded_company(s)) is not None]
             total = sum(len(g) for _, g in graphs)
@@ -409,6 +428,11 @@ def run_job(run_id: int) -> None:
             _progress(run, 0, total, 'Starting')
             for snap, graph in graphs:
                 _progress(run, done, total, f'Removing {snap.company_name}')
+                try:   # its test Customer and subscriptions in Stripe (core/stripe_demo.py); never stops the removal
+                    from core.stripe_demo import forget_billing
+                    forget_billing(loaded_company(snap))
+                except Exception:  # noqa: BLE001
+                    logger.warning('Could not end the Stripe test billing of %s', snap.company_name, exc_info=True)
                 done += delete_rows(graph)
                 DemoSnapshot.objects.filter(pk=snap.pk).update(password='', loaded_at=None)
                 _progress(run, done, total, f'{snap.company_name} removed')
@@ -529,6 +553,7 @@ def _employee_logins(snap, company) -> list:
 
 def overview() -> list:
     """Each snapshot, and, while it is loaded, its logins (with the password), employees and agents."""
+    from core import stripe_mode
     from core.crypto_utils import decrypt_secret
     from core.models import Agent, CompanyModulePurchase, CompanyUser, DemoSnapshot
     agent_names = dict(Agent.objects.values_list('slug', 'name'))
@@ -550,6 +575,8 @@ def overview() -> list:
                 'employee_logins': _employee_logins(snap, company),
                 'agents': sorted(agent_names.get(m, m) for m in CompanyModulePurchase.objects
                                  .filter(company=company, status='active').values_list('module_name', flat=True)),
+                # Always test mode for a demo company (core/stripe_mode.py); None when there are no test keys.
+                'stripe_mode': stripe_mode.mode_for(company),
             })
         out.append(item)
     return out

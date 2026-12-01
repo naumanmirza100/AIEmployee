@@ -29,6 +29,18 @@ from django.db.models import Count
 from core.models import AgentPlan, CompanyModulePurchase
 
 
+def _owned_price_ids():
+    """Every Stripe Price id a plan row points at, in either mode."""
+    ids = set()
+    for test_id, live_id in AgentPlan.objects.values_list('stripe_price_id', 'stripe_live_price_id'):
+        ids.update(x for x in (test_id, live_id) if x)
+    return ids
+
+
+def _uses(plan, price_ids):
+    return bool({plan.stripe_price_id, plan.stripe_live_price_id} & set(price_ids))
+
+
 class Command(BaseCommand):
     help = 'Collapse each agent to one monthly + one yearly plan (deactivates the rest).'
 
@@ -48,24 +60,22 @@ class Command(BaseCommand):
         plan row. The "never strand a payer" guarantee silently stopped holding at
         exactly the moment it mattered.
         """
-        from django.conf import settings
         import stripe
+        from core import stripe_mode
 
-        secret = getattr(settings, 'STRIPE_SECRET_KEY', None)
-        if not secret or secret == 'sk_test_placeholder':
+        modes = stripe_mode.configured_modes()
+        if not modes:
             self.stdout.write(self.style.WARNING(
                 'Stripe is not configured — cannot confirm which prices are in use. '
                 'Falling back to local data; review the plan carefully before --commit.'
             ))
-            return {
-                p.stripe_price_id
-                for p in AgentPlan.objects.exclude(stripe_price_id=None)
-            }, False
+            return _owned_price_ids(), False
 
-        stripe.api_key = secret
+        # Every Stripe mode that has keys: a plan's test and live Prices are both "in use" if anything bills them.
         live = set()
         try:
-            for sub in stripe.Subscription.list(status='all', limit=100).auto_paging_iter():
+            for sub in (s for mode in modes for s in stripe.Subscription.list(
+                    status='all', limit=100, api_key=stripe_mode.secret_key(mode)).auto_paging_iter()):
                 if sub.get('status') not in ('active', 'trialing', 'past_due', 'unpaid'):
                     continue
                 for item in (sub.get('items') or {}).get('data') or []:
@@ -94,7 +104,7 @@ class Command(BaseCommand):
 
         # Any plan row whose price a live subscription uses, plus a report of live
         # prices no plan row owns any more (orphaned by a past price edit).
-        owned = {p.stripe_price_id for p in AgentPlan.objects.exclude(stripe_price_id=None)}
+        owned = _owned_price_ids()
         stranded = live_price_ids - owned
 
         agents = (
@@ -123,14 +133,14 @@ class Command(BaseCommand):
                 if not paid:
                     continue
 
-                in_use = [p for p in paid if p.stripe_price_id in live_price_ids]
+                in_use = [p for p in paid if _uses(p, live_price_ids)]
                 winner = in_use[0] if in_use else min(paid, key=lambda p: Decimal(p.price_usd))
                 keeping.append(winner)
                 to_deactivate.extend([p for p in paid if p.id != winner.id])
 
         self.stdout.write(self.style.MIGRATE_HEADING('\nKEEPING:'))
         for p in sorted(keeping, key=lambda x: (x.agent_name, x.billing_interval)):
-            flag = '  (in use by a live subscription)' if p.stripe_price_id in live_price_ids else ''
+            flag = '  (in use by a live subscription)' if _uses(p, live_price_ids) else ''
             self.stdout.write(f'  {p.agent_name:<24} {p.billing_interval:<6} ${p.price_usd}{flag}')
 
         self.stdout.write(self.style.MIGRATE_HEADING('\nDEACTIVATING:'))
