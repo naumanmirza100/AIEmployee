@@ -14,10 +14,20 @@
 # an hour, so the whole app would lock itself out and every agent's scheduled
 # work failed with OperationalError(1226) until the hour rolled over. A local
 # MariaDB has no such cap, and the round trip drops from ~150 ms to sub-ms.
+#
+# Memory ceilings (mem_limit, 3 Dec 2026). The server is shared with TutorNearby's
+# live classes (2 CPUs, 7.5 GB). The ceilings were first set on the running
+# containers with `docker update`, which a `docker compose up -d` that recreates
+# a container silently drops, so they live here. A runaway process is then killed
+# inside its own container instead of the kernel picking a victim on the box.
+# mem_limit, not deploy.resources: compose ignores the latter outside swarm.
+# Check before raising one: the ceilings of both projects already add up to more
+# than the box has.
 
 services:
   redis:
     image: redis:7-alpine
+    mem_limit: 256m
     # No persistence needed: Celery re-queues on failure and nothing here is a
     # source of truth. Drop `--save ""` if you want an RDB snapshot.
     command: redis-server --save "" --appendonly no
@@ -30,6 +40,7 @@ services:
 
   db:
     image: mariadb:11.4
+    mem_limit: 768m
     # Opt-in. `docker compose up -d` does NOT start this; only a host that sets
     # COMPOSE_PROFILES=localdb in its .env gets it. That matters because
     # .github/workflows/deploy.yml runs `docker compose up --build -d` on every
@@ -65,6 +76,7 @@ services:
 
   web:
     build: .
+    mem_limit: 1024m
     env_file: .env
     environment:
       # Override the .env localhost values — inside the network the host is
@@ -90,6 +102,9 @@ services:
 
   worker:
     build: .
+    # For the parent and its 4 prefork processes together; each process is replaced once a task leaves it
+    # past ~586 MiB (CELERY_WORKER_MAX_MEMORY_PER_CHILD).
+    mem_limit: 2500m
     env_file: .env
     environment:
       CELERY_BROKER_URL: redis://redis:6379/0
@@ -116,6 +131,7 @@ services:
 
   beat:
     build: .
+    mem_limit: 1024m
     env_file: .env
     environment:
       CELERY_BROKER_URL: redis://redis:6379/0
